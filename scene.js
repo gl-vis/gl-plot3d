@@ -11,6 +11,7 @@ var mouseChange  = require('mouse-change')
 var perspective  = require('gl-mat4/perspective')
 var ortho        = require('gl-mat4/ortho')
 var createShader = require('./lib/shader')
+var oit          = require('./lib/oit')
 var isMobile = require('is-mobile')({ tablet: true, featureDetect: true })
 
 module.exports = {
@@ -62,6 +63,7 @@ function defaultBool(x) {
 }
 
 function createScene(options) {
+  oit.loadHooks()
   options = options || {}
   options.camera = options.camera || {}
 
@@ -365,6 +367,8 @@ function createScene(options) {
     }
 
     //Clean up buffers
+    oitRelease()
+    if(oitState.composite) oitState.composite.shader.dispose()
     accumBuffer.dispose()
     for(var i=0; i<pickBuffers.length; ++i) {
       pickBuffers[i].dispose()
@@ -518,6 +522,304 @@ function createScene(options) {
     [-Infinity,-Infinity,-Infinity]]
 
   var prevBounds = [nBounds[0].slice(), nBounds[1].slice()]
+
+  // ---- order independent transparency: state, status and rendering (see oitProbe and friends above) ----
+  var oitState = {
+    mode: 'off',       // requested: 'off' | 'auto'
+    cfg: null,         // chosen configuration, or null (legacy)
+    reason: null,
+    targets: null,
+    composite: null,
+    statusKey: ''
+  }
+
+  var OIT_NONE = {mode: 'none', variant: null, tier: 4, reason: 'no-transparent', format: null, mrt: false, nodes: 0, passes: 1, mixed: false, targetBytes: 0}
+  scene.oit = OIT_NONE
+  scene.onoitstatus = null
+
+  scene.getOITStatus = function() {
+    return scene.oit
+  }
+
+  function oitSetStatus(st) {
+    var key = JSON.stringify(st)
+    scene.oit = st
+    if(key !== oitState.statusKey) {
+      oitState.statusKey = key
+      if(typeof scene.onoitstatus === 'function') {
+        try { scene.onoitstatus(st) } catch(e) { /* a listener must not break rendering */ }
+      }
+    }
+  }
+
+  function oitRelease() {
+    if(oitState.targets) {
+      if(!scene.contextLost) oit.freeTargets(gl, oitState.targets)
+      oitState.targets = null
+    }
+  }
+
+  // mode: 'off' | 'auto'
+  scene.setOIT = function(mode) {
+    oit.loadHooks()
+    oitRelease()
+    oitState.cfg = null
+    oitState.reason = null
+    oitState.mode = mode || 'off'
+    oitState.failedSize = null
+    dirty = true
+  }
+
+  // forget the cached probe and configuration (used after changing the test hooks)
+  scene.resetOIT = function() {
+    oit.loadHooks()
+    oitRelease()
+    for(var i = oit.probeCache.length - 1; i >= 0; --i) {
+      if(oit.probeCache[i].gl === gl) oit.probeCache.splice(i, 1)
+    }
+    oitState.cfg = null
+    oitState.failedSize = null
+    dirty = true
+  }
+
+  // Decide the configuration for the requested mode and the probed capabilities.
+  function oitConfigure() {
+    var caps = oit.probe(gl)
+    if(!caps.ok) return {cfg: null, reason: caps.reason}
+    var name = oit.hooks().variant || 'D16'
+    var v = oit.OIT_VARIANTS[name] || oit.OIT_VARIANTS.D16
+    var cfg = {variant: name, K: v.K, anchored: v.anchored, accFmt: caps.accFmt, tauFmt: caps.tauFmt, caps: caps, notes: []}
+    cfg.mm = oit.ext(gl, 'EXT_blend_minmax')
+    cfg.db = oit.ext(gl, 'WEBGL_draw_buffers')
+    // anchor in 16 bit floats unless asked otherwise (memory); test hook anchorF32
+    cfg.anchorFmt = oit.hooks().anchorF32 ? cfg.accFmt : (caps.anchorOK.f16 ? 'f16' : cfg.accFmt)
+    cfg.reuse = !oit.hooks().noReuse
+    if(cfg.anchored && !caps.anchorOK[cfg.anchorFmt]) {
+      cfg.anchored = false
+      cfg.notes.push('no-minmax-anchor')
+      cfg.variant = 'D2-' + cfg.K
+    }
+    cfg.mrt = !!(caps.mrtOK && cfg.db && caps.maxDraw >= cfg.K / 4)
+    cfg.tier = !cfg.mrt ? 3 : (cfg.accFmt === 'f32' ? 1 : 2)
+    var nT = cfg.K / 4
+    cfg.passes = (cfg.anchored ? 1 : 0) + (cfg.mrt ? 1 : nT) + 1
+    return {cfg: cfg, reason: cfg.notes.length ? cfg.notes.join(',') : null}
+  }
+
+  var OIT_LEGACY = function(reason, mixed) {
+    return {mode: 'legacy', variant: null, tier: 4, reason: reason, format: null, mrt: false, nodes: 0, passes: 1, mixed: !!mixed, targetBytes: 0}
+  }
+
+  // Returns true if this frame's transparent OIT objects should use the OIT passes.
+  function oitPrepare(width, height) {
+    if(oitState.mode === 'off') {
+      oitSetStatus(OIT_LEGACY('off'))
+      return false
+    }
+    if(!oitState.cfg && !oitState.reason) {
+      var c = oitConfigure()
+      oitState.cfg = c.cfg
+      oitState.reason = c.reason
+      // the probe leaves GL state behind; put the opaque pass state back
+      oitRestoreState(width, height)
+    }
+    var cfg = oitState.cfg
+    if(!cfg) {
+      oitSetStatus(OIT_LEGACY(oitState.reason))
+      return false
+    }
+    var T = oitState.targets
+    var sizeKey = width + 'x' + height
+    if(!T && oitState.failedSize === sizeKey) {
+      oitSetStatus(OIT_LEGACY('alloc-failed'))
+      return false
+    }
+    if(!T || T.w !== width || T.h !== height) {
+      oitRelease()
+      try {
+        oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
+      } catch(e) {
+        // no MRT, then give up for this size
+        if(cfg.mrt) {
+          cfg.mrt = false
+          cfg.tier = 3
+          cfg.passes = (cfg.anchored ? 1 : 0) + cfg.K / 4 + 1
+          cfg.notes.push('mrt-alloc-failed')
+          try {
+            oitState.targets = oit.allocTargets(gl, cfg.caps, cfg, width, height, accumBuffer)
+          } catch(e2) {
+            oitState.targets = null
+          }
+        }
+        if(!oitState.targets) {
+          oitRestoreState(width, height)
+          oitState.failedSize = sizeKey
+          oitSetStatus(OIT_LEGACY('alloc-failed'))
+          return false
+        }
+      }
+      oitRestoreState(width, height)
+      if(cfg.accFmt && !cfg.formatStr) {
+        cfg.formatStr = 'acc=' + cfg.accFmt + ',tau=' + cfg.tauFmt + (cfg.anchored ? ',anchor=' + cfg.anchorFmt : '') + (cfg.reuse ? ',shared=accumBuffer' : '')
+      }
+    }
+    oitSetStatus({
+      mode: cfg.anchored ? 'D' : 'D2',
+      variant: cfg.variant,
+      tier: cfg.tier,
+      reason: cfg.notes.length ? cfg.notes.join(',') : null,
+      format: cfg.formatStr,
+      mrt: cfg.mrt,
+      nodes: cfg.K,
+      passes: cfg.passes,
+      mixed: !!oitState.mixed,
+      targetBytes: oitState.targets.bytes,
+      reusedBytes: oitState.targets.reusedBytes
+    })
+    return true
+  }
+
+  function oitRestoreState(width, height) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, width, height)
+    gl.disable(gl.BLEND)
+    gl.blendEquation(gl.FUNC_ADD)
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(true)
+    gl.enable(gl.DEPTH_TEST)
+    gl.depthFunc(gl.LEQUAL)
+    gl.disable(gl.CULL_FACE)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+  }
+
+  function oitDrawObjs(objs, ctx) {
+    for(var i = 0; i < objs.length; ++i) {
+      objs[i].drawOIT(cameraParams, ctx)
+    }
+  }
+
+  function renderOIT(objs, width, height) {
+    var cfg = oitState.cfg
+    var T = oitState.targets
+    var db = cfg.db
+    var nT = cfg.K / 4
+    var t
+    var ext = oit.depthExtent(objs, cameraParams, scene.bounds)
+    var ctx = {
+      pass: 0, K: cfg.K, anchored: cfg.anchored, mrt: cfg.mrt, group: 0,
+      map: [ext.min, ext.inv], invSize: [1 / width, 1 / height],
+      anchorUnit: 0, tauUnit: 1
+    }
+    var depthFbo = cfg.anchored ? T.anchorFbo : T.tauFbo[0]
+    if(T.resync) T.resync()
+
+    gl.viewport(0, 0, width, height)
+
+    oit.timerBegin(gl, 'depth')
+    //1. depth of the opaque objects (as the legacy pre-pass does), into the shared depth buffer
+    gl.bindFramebuffer(gl.FRAMEBUFFER, depthFbo)
+    gl.enable(gl.DEPTH_TEST)
+    gl.disable(gl.BLEND)
+    gl.colorMask(false, false, false, false)
+    gl.depthMask(true)
+    gl.depthFunc(gl.LESS)
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    if(axes.enable && axes.isTransparent()) {
+      axes.drawTransparent(cameraParams)
+    }
+    for(var i = 0; i < numObjsNow(); ++i) {
+      var o = objects[i]
+      if(o.isOpaque && o.isOpaque()) o.draw(cameraParams)
+    }
+
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(false)
+    gl.enable(gl.BLEND)
+
+    //2. anchor: nearest transparent depth per pixel (MIN blending)
+    oit.timerBegin(gl, 'anchor')
+    if(cfg.anchored) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.anchorFbo)
+      gl.clearColor(1000, 1000, 1000, 1000)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      gl.blendEquation(cfg.mm.MIN_EXT)
+      gl.blendFunc(gl.ONE, gl.ONE)
+      ctx.pass = 0
+      oitDrawObjs(objs, ctx)
+      gl.blendEquation(gl.FUNC_ADD)
+    }
+
+    //3. optical depth tau = -ln(1-alpha), tent-splatted into K nodes
+    oit.timerBegin(gl, 'tau')
+    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.clearColor(0, 0, 0, 0)
+    if(cfg.anchored) {
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, T.anchorTex)
+    }
+    ctx.pass = 1
+    if(cfg.mrt) {
+      var list = []
+      for(t = 0; t < nT; ++t) list.push(db.COLOR_ATTACHMENT0_WEBGL + t)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[0])
+      db.drawBuffersWEBGL(list)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      oitDrawObjs(objs, ctx)
+    } else {
+      for(t = 0; t < nT; ++t) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, T.tauFbo[t])
+        gl.clear(gl.COLOR_BUFFER_BIT)
+        ctx.group = t
+        oitDrawObjs(objs, ctx)
+      }
+      ctx.group = 0
+    }
+
+    //4. colour weighted by the transmittance in front of each fragment, accumulated
+    oit.timerBegin(gl, 'colour')
+    for(t = 0; t < nT; ++t) {
+      gl.activeTexture(gl.TEXTURE1 + t)
+      gl.bindTexture(gl.TEXTURE_2D, T.tauTex[t])
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, T.accFbo)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    ctx.pass = 2
+    oitDrawObjs(objs, ctx)
+
+    //5. composite over the screen: normalise, apply the exact coverage 1 - exp(-sum tau)
+    oit.timerBegin(gl, 'composite')
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.disable(gl.DEPTH_TEST)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    if(!oitState.composite || oitState.composite.K !== cfg.K) {
+      if(oitState.composite) oitState.composite.shader.dispose()
+      oitState.composite = {
+        K: cfg.K,
+        shader: oit.createGLShader(gl, oit.VERT, oit.compositeSrc(cfg.K), null, [{name: 'position', type: 'vec2'}])
+      }
+    }
+    var cs = oitState.composite.shader
+    cs.bind()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, T.accTex)
+    cs.uniforms.oitAcc = 0
+    cs.uniforms.oitInvSize = ctx.invSize
+    for(t = 0; t < nT; ++t) cs.uniforms['oitTau' + t] = 1 + t
+    drawTriangle(gl)
+
+    for(t = nT; t >= 0; --t) {
+      gl.activeTexture(gl.TEXTURE0 + t)
+      gl.bindTexture(gl.TEXTURE_2D, null)
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.disable(gl.BLEND)
+    oit.timerEnd(gl)
+  }
+
+  function numObjsNow() {
+    return objects.length
+  }
 
   function redraw() {
     if(checkContextLoss()) {
@@ -709,6 +1011,28 @@ function createScene(options) {
     }
 
     if(hasTransparent) {
+      // objects that can draw order independently are split off
+      var oitObjs = []
+      var legacyObjs = false
+      for(var i=0; i<numObjs; ++i) {
+        var obj = objects[i]
+        if(obj.isTransparent && obj.isTransparent()) {
+          if(obj.drawOIT) {
+            oitObjs.push(obj)
+          } else {
+            legacyObjs = true
+          }
+        }
+      }
+      var oitUse = false
+      oitState.mixed = legacyObjs || axes.isTransparent()
+      if(oitObjs.length > 0) {
+        oitUse = oitPrepare(width, height)
+      } else {
+        oitSetStatus(OIT_LEGACY(oitState.mode === 'off' ? 'off' : 'no-oit-objects'))
+      }
+
+      if(!oitUse || legacyObjs || axes.isTransparent()) {
       //Render transparent pass
       accumBuffer.shape = viewShape
       accumBuffer.bind()
@@ -743,7 +1067,7 @@ function createScene(options) {
 
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
-        if(obj.isTransparent && obj.isTransparent()) {
+        if(obj.isTransparent && obj.isTransparent() && !(oitUse && obj.drawOIT)) {
           obj.drawTransparent(cameraParams)
         }
       }
@@ -761,6 +1085,16 @@ function createScene(options) {
 
       //Turn off blending
       gl.disable(gl.BLEND)
+      }
+
+      if(oitUse) {
+        renderOIT(oitObjs, width, height)
+      } else {
+        oitRelease()
+      }
+    } else if(scene.oit !== OIT_NONE) {
+      oitRelease()
+      oitSetStatus(OIT_NONE)
     }
 
     //Clear dirty flags
@@ -851,3 +1185,4 @@ function calcCameraParams(scene, isOrtho) {
     }
   }
 }
+
