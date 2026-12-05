@@ -228,7 +228,7 @@ Selects how transparent objects blend.
 * `options.disableExtensions` is an array of names of WebGL extensions that the passes must not use, for a driver that reports an extension it cannot run, or to test a fallback
 * `options.maxBytes` is the most memory the render targets may take. A frame that needs more blends in draw order.
 
-`'auto'` needs a WebGL 1 context with float render targets that blend. Without them the scene blends in draw order. The render targets take up to 58 bytes for each pixel of the drawing buffer: 4 half float textures for the optical depth, 1 for the nearest depth, 1 float texture for the color and a 16 bit depth buffer. The scene frees them in a frame without such objects.
+`'auto'` needs a WebGL 1 context with float render targets that blend. Without them the scene blends in draw order. The render targets take 42 bytes for each pixel of the drawing buffer: 4 half float textures for the optical depth, 1 for the nearest depth and a 16 bit depth buffer. The color accumulates in the float texture that the scene has for the draw order pass. A scene without that float texture needs one more, up to 58 bytes for each pixel. The scene frees the targets in a frame without such objects.
 
 #### `scene.getOITStatus()`
 Returns what the last frame did, as an object with these fields:
@@ -241,7 +241,7 @@ Returns what the last frame did, as an object with these fields:
 * `passes` is the number of times the objects are drawn (2 to 6)
 * `format` is the type of the color target, `'float32'` or `'float16'`
 * `mixed` is `true` if other transparent objects were drawn with the draw order pass in the same frame
-* `bytes` is the size of the render targets
+* `bytes` is the size of the render targets, without a texture that the scene shares
 
 ### Objects with order independent transparency
 

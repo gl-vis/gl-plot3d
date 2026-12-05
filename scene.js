@@ -766,9 +766,14 @@ function createScene(options) {
           }
         }
       }
-      var oitActive = oitObjects.length > 0 ?
-        oit.prepare(width, height, accumulate) :
+      var oitActive = false
+      if(oitObjects.length > 0) {
+        //The passes accumulate into the color texture of the accumulation buffer if it holds floats
+        accumBuffer.shape = viewShape
+        oitActive = oit.prepare(width, height, accumulate, accumBuffer.color[0])
+      } else {
         oit.idle('no-oit-objects', accumulate)
+      }
 
       if(accumulate || !oitActive) {
         //Render transparent pass
