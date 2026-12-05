@@ -11,6 +11,7 @@ var mouseChange  = require('mouse-change')
 var perspective  = require('gl-mat4/perspective')
 var ortho        = require('gl-mat4/ortho')
 var createShader = require('./lib/shader')
+var createOIT    = require('./lib/oit')
 var isMobile = require('is-mobile')({ tablet: true, featureDetect: true })
 
 module.exports = {
@@ -107,6 +108,10 @@ function createScene(options) {
 
   var accumShader = createShader(gl)
 
+  //Order independent transparency
+  var oit = createOIT(gl)
+  var oitObjects = []
+
   var isOrtho =
     (options.cameraObject && options.cameraObject._ortho === true) ||
     (options.camera.projection && options.camera.projection.type === 'orthographic') ||
@@ -187,6 +192,7 @@ function createScene(options) {
     onselect:     options.onselect || null,
     onrender:     options.onrender || null,
     onclick:      options.onclick  || null,
+    onoitstatus:  options.onoitstatus || null,
     cameraParams: cameraParams,
     oncontextloss: null,
     mouseListener: null,
@@ -232,6 +238,30 @@ function createScene(options) {
   }
 
   var pickShape = [ (gl.drawingBufferWidth/scene.pixelRatio)|0, (gl.drawingBufferHeight/scene.pixelRatio)|0 ]
+
+  oit.onstatus = function(status) {
+    if(scene.onoitstatus) {
+      scene.onoitstatus(status)
+    }
+  }
+
+  scene.setOIT = function(mode, options) {
+    if(scene._stopped) {
+      return
+    }
+    oit.configure(mode, options)
+    dirty = true
+  }
+
+  scene.getOITStatus = function() {
+    return oit.status
+  }
+
+  if(typeof options.oit === 'string') {
+    oit.configure(options.oit)
+  } else if(options.oit) {
+    oit.configure(options.oit.mode, options.oit)
+  }
 
   function resizeListener() {
     if(scene._stopped) {
@@ -365,6 +395,7 @@ function createScene(options) {
     }
 
     //Clean up buffers
+    oit.dispose()
     accumBuffer.dispose()
     for(var i=0; i<pickBuffers.length; ++i) {
       pickBuffers[i].dispose()
@@ -518,6 +549,19 @@ function createScene(options) {
     [-Infinity,-Infinity,-Infinity]]
 
   var prevBounds = [nBounds[0].slice(), nBounds[1].slice()]
+
+  //Draws what hides the transparent objects
+  function drawOpaque() {
+    if(axes.enable && axes.isTransparent()) {
+      axes.drawTransparent(cameraParams)
+    }
+    for(var i=0; i<objects.length; ++i) {
+      var obj = objects[i]
+      if(obj.isOpaque && obj.isOpaque()) {
+        obj.draw(cameraParams)
+      }
+    }
+  }
 
   function redraw() {
     if(checkContextLoss()) {
@@ -709,58 +753,88 @@ function createScene(options) {
     }
 
     if(hasTransparent) {
-      //Render transparent pass
-      accumBuffer.shape = viewShape
-      accumBuffer.bind()
-      gl.clear(gl.DEPTH_BUFFER_BIT)
-      gl.colorMask(false, false, false, false)
-      gl.depthMask(true)
-      gl.depthFunc(gl.LESS)
-
-      //Render forward facing objects
-      if(axes.enable && axes.isTransparent()) {
-        axes.drawTransparent(cameraParams)
-      }
-      for(var i=0; i<numObjs; ++i) {
-        var obj = objects[i]
-        if(obj.isOpaque && obj.isOpaque()) {
-          obj.draw(cameraParams)
-        }
-      }
-
-      //Render transparent pass
-      gl.enable(gl.BLEND)
-      gl.blendEquation(gl.FUNC_ADD)
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-      gl.colorMask(true, true, true, true)
-      gl.depthMask(false)
-      gl.clearColor(0,0,0,0)
-      gl.clear(gl.COLOR_BUFFER_BIT)
-
-      if(axes.isTransparent()) {
-        axes.drawTransparent(cameraParams)
-      }
-
+      //Objects with drawOIT take the order independent passes, the others the accumulation pass
+      var accumulate = axes.isTransparent()
+      oitObjects.length = 0
       for(var i=0; i<numObjs; ++i) {
         var obj = objects[i]
         if(obj.isTransparent && obj.isTransparent()) {
-          obj.drawTransparent(cameraParams)
+          if(obj.drawOIT) {
+            oitObjects.push(obj)
+          } else {
+            accumulate = true
+          }
         }
       }
+      var oitActive = false
+      if(oitObjects.length > 0) {
+        //The passes accumulate into the color texture of the accumulation buffer if it holds floats
+        accumBuffer.shape = viewShape
+        oitActive = oit.prepare(width, height, accumulate, accumBuffer.color[0])
+      } else {
+        oit.idle('no-oit-objects', accumulate)
+      }
 
-      //Unbind framebuffer
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      if(accumulate || !oitActive) {
+        //Render transparent pass
+        accumBuffer.shape = viewShape
+        accumBuffer.bind()
+        gl.clear(gl.DEPTH_BUFFER_BIT)
+        gl.colorMask(false, false, false, false)
+        gl.depthMask(true)
+        gl.depthFunc(gl.LESS)
 
-      //Draw composite pass
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-      gl.disable(gl.DEPTH_TEST)
-      accumShader.bind()
-      accumBuffer.color[0].bind(0)
-      accumShader.uniforms.accumBuffer = 0
-      drawTriangle(gl)
+        //Render forward facing objects
+        if(axes.enable && axes.isTransparent()) {
+          axes.drawTransparent(cameraParams)
+        }
+        for(var i=0; i<numObjs; ++i) {
+          var obj = objects[i]
+          if(obj.isOpaque && obj.isOpaque()) {
+            obj.draw(cameraParams)
+          }
+        }
 
-      //Turn off blending
-      gl.disable(gl.BLEND)
+        //Render transparent pass
+        gl.enable(gl.BLEND)
+        gl.blendEquation(gl.FUNC_ADD)
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        gl.colorMask(true, true, true, true)
+        gl.depthMask(false)
+        gl.clearColor(0,0,0,0)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+
+        if(axes.isTransparent()) {
+          axes.drawTransparent(cameraParams)
+        }
+
+        for(var i=0; i<numObjs; ++i) {
+          var obj = objects[i]
+          if(obj.isTransparent && obj.isTransparent() && !(oitActive && obj.drawOIT)) {
+            obj.drawTransparent(cameraParams)
+          }
+        }
+
+        //Unbind framebuffer
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+
+        //Draw composite pass
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        gl.disable(gl.DEPTH_TEST)
+        accumShader.bind()
+        accumBuffer.color[0].bind(0)
+        accumShader.uniforms.accumBuffer = 0
+        drawTriangle(gl)
+
+        //Turn off blending
+        gl.disable(gl.BLEND)
+      }
+
+      if(oitActive) {
+        oit.render(oitObjects, drawOpaque, cameraParams, scene.bounds, width, height)
+      }
+    } else {
+      oit.idle('no-transparent')
     }
 
     //Clear dirty flags

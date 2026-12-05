@@ -204,6 +204,8 @@ Creates a new scene object.
 * `snapToData` snap selections to data points
 * `onselect` called whenever the currently highlighted data point changes
 * `onrender` called whenever the scene is drawn
+* `oit` `'auto'` blends transparent objects by depth with order independent transparency, see `scene.setOIT`. An object `{mode, disableExtensions, maxBytes}` also sets its options (default `'off'`)
+* `onoitstatus` called with the status whenever the result of `scene.getOITStatus()` changes
 
 ## Methods
 
@@ -218,6 +220,43 @@ Forces an immediate redraw of the scene and pick buffer.  Useful if you are s
 
 #### `scene.dispose()`
 Destroys the scene and releases all associated resources.  Also destroys all attached objects.
+
+#### `scene.setOIT(mode[, options])`
+Selects how transparent objects blend.
+
+* `mode` is `'off'` (default) or `'auto'`. With `'off'` they blend in the order of the draw calls. With `'auto'`, objects that have a `drawOIT` method blend by depth, and the order of the draw calls has no effect. Other transparent objects keep the draw order pass.
+* `options.disableExtensions` is an array of names of WebGL extensions that the passes must not use, for a driver that reports an extension it cannot run, or to test a fallback
+* `options.maxBytes` is the most memory the render targets may take. A frame that needs more blends in draw order.
+
+`'auto'` needs a WebGL 1 context with float render targets that blend. Without them the scene blends in draw order. The render targets take 42 bytes for each pixel of the drawing buffer: 4 half float textures for the optical depth, 1 for the nearest depth and a 16 bit depth buffer. The color accumulates in the float texture that the scene has for the draw order pass. A scene without that float texture needs one more, up to 58 bytes for each pixel. That is the case on a mobile device and with `preserveDrawingBuffer: true` in `glOptions`. The scene frees the targets in a frame without such objects.
+
+#### `scene.getOITStatus()`
+Returns what the last frame did, as an object with these fields:
+
+* `active` is `true` if objects were drawn with the order independent passes
+* `reason` tells why not: `'off'`, `'no-transparent'`, `'no-oit-objects'`, `'webgl2-context'`, `'no-highp-fragment'`, `'few-texture-units'`, `'no-float-target'`, `'no-float-blend'`, `'probe-failed'`, `'over-budget'` or `'alloc-failed'`. It is `null` if `active` is `true`.
+* `anchored` is `true` if the depth nodes of a pixel start at its nearest transparent fragment. This needs `EXT_blend_minmax`. Otherwise they span the depth range of all transparent objects.
+* `mrt` is `true` if the optical depth is drawn in one pass, with `WEBGL_draw_buffers`, and not in 4
+* `nodes` is the number of depth nodes of a pixel (16)
+* `passes` is the number of times the objects are drawn (2 to 6)
+* `format` is the type of the color target, `'float32'` or `'float16'`
+* `mixed` is `true` if other transparent objects were drawn with the draw order pass in the same frame
+* `bytes` is the size of the render targets, without a texture that the scene shares
+
+### Objects with order independent transparency
+
+An object takes part if it has a method `drawOIT(camera, context)`. The scene calls it once for each pass, in place of `drawTransparent(camera)`, with blending set to add what the fragment shader writes. `context` has these fields:
+
+* `pass` is `0`, `1` or `2`
+* `nodes` is the number of depth nodes, 16
+* `anchored` and `mrt` as in the status. With `anchored`, pass 0 runs and passes 1 and 2 read its texture.
+* `group` is the index of the render target of pass 1 if `mrt` is `false`, from 0 to 3
+* `depthMap` is `[min, scale]`. For a fragment at the view space depth `z`, `f = (-z - min) * scale` is in 0 to 1 within the transparent objects.
+* `invSize` is `[1 / width, 1 / height]` of the drawing buffer
+* `anchorUnit` is the texture unit of the result of pass 0
+* `opticalDepthUnit` is the first of the 4 texture units of the result of pass 1
+
+In pass 0 the fragment shader writes `f` to all channels. In pass 1 it writes the optical depth of the fragment, `-log(1 - alpha)`, split between the two nodes next to its depth: 4 nodes for each render target, in `gl_FragData[0]` to `gl_FragData[3]` with `mrt`, else the 4 nodes of `group` in `gl_FragColor`. In pass 2 it writes `vec4(color * w, w)`, where `w` is the optical depth times the transmittance of the nodes in front of the fragment. [gl-scatter3d](https://github.com/gl-vis/gl-scatter3d) has an implementation in `lib/oit-fragment.glsl`.
 
 ## Properties
 
